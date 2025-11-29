@@ -2142,6 +2142,22 @@ FMT_CONSTEXPR FMT_INLINE auto write(basic_appender<Char> out, T value,
                                   specs);
 }
 
+// Custom locale overload
+template <typename Char, typename T,
+          FMT_ENABLE_IF(is_integral<T>::value &&
+                        !std::is_same<T, bool>::value &&
+                        !std::is_same<T, Char>::value)>
+FMT_CONSTEXPR FMT_INLINE auto write(basic_appender<Char> out, T value,
+                                    const format_specs& specs, custom_locale_ref loc)
+    -> basic_appender<Char> {
+  if (specs.localized()) {
+    // TODO: Implement custom locale write
+    return out;
+  }
+  return write_int_noinline<Char>(out, make_write_int_arg(value, specs.sign()),
+                                  specs);
+}
+
 // An inlined version of write used in format string compilation.
 template <typename Char, typename OutputIt, typename T,
           FMT_ENABLE_IF(is_integral<T>::value &&
@@ -4333,6 +4349,36 @@ FMT_NODISCARD FMT_INLINE auto formatted_size(locale_ref loc,
 }
 
 FMT_API auto vformat(string_view fmt, format_args args) -> std::string;
+
+// Custom localization functions
+FMT_API auto vformat(const custom_locale_ref& loc, string_view fmt, format_args args) -> std::string;
+
+template <typename... T>
+FMT_NODISCARD FMT_INLINE auto format(const custom_locale_ref& loc, format_string<T...> fmt, T&&... args) -> std::string {
+  return vformat(loc, fmt.str, vargs<T...>{{args...}});
+}
+
+template <typename OutputIt,
+          FMT_ENABLE_IF(detail::is_output_iterator<OutputIt, char>::value)>
+auto vformat_to(OutputIt out, const custom_locale_ref& loc, string_view fmt, format_args args) -> OutputIt {
+  auto&& buf = detail::get_buffer<char>(out);
+  detail::vformat_to(buf, fmt, args, loc);
+  return detail::get_iterator(buf, out);
+}
+
+template <typename OutputIt, typename... T,
+          FMT_ENABLE_IF(detail::is_output_iterator<OutputIt, char>::value)>
+FMT_INLINE auto format_to(OutputIt out, const custom_locale_ref& loc, format_string<T...> fmt, T&&... args) -> OutputIt {
+  return fmt::vformat_to(out, loc, fmt.str, vargs<T...>{{args...}});
+}
+
+
+template <typename... T>
+FMT_NODISCARD FMT_INLINE auto formatted_size(const custom_locale_ref& loc, format_string<T...> fmt, T&&... args) -> size_t {
+  auto buf = detail::counting_buffer<>();
+  detail::vformat_to(buf, fmt.str, vargs<T...>{{args...}}, loc);
+  return buf.count();
+}
 
 /**
  * Formats `args` according to specifications in `fmt` and returns the result

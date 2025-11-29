@@ -32,6 +32,46 @@
 
 FMT_BEGIN_NAMESPACE
 
+// Forward declaration of custom_locale_ref
+class custom_locale_ref;
+
+// Custom locale writer for numeric formatting
+template <typename Char = char>
+struct custom_loc_writer {
+  basic_appender<Char> out;
+  const detail::custom_format_specs& specs;
+
+  template <typename T, FMT_ENABLE_IF(is_integer<T>::value)>
+  auto operator()(T value) -> bool {
+    auto arg = make_write_int_arg(value, specs.sign);
+    write_int(out, static_cast<uint64_or_128_t<T>>(arg.abs_value), arg.prefix,
+              static_cast<const format_specs&>(specs), digit_grouping<Char>(specs.grouping, std::basic_string<Char>(1, specs.thousands_sep)));
+    return true;
+  }
+
+  template <typename T, FMT_ENABLE_IF(!is_integer<T>::value)>
+  auto operator()(T) -> bool {
+    return false;
+  }
+};
+
+// Custom localization writing function
+template <typename OutputIt, typename T>
+FMT_CONSTEXPR auto write_custom_localized(OutputIt out, T value, const detail::custom_format_specs& specs) -> OutputIt {
+  if constexpr (is_integral<T>::value && !std::is_same<T, bool>::value && !std::is_same<T, char>::value) {
+    auto appender = basic_appender<OutputIt>(out);
+    if (specs.localized) {
+      custom_loc_writer<char>{appender, specs}(value);
+    } else {
+      auto format_specs = static_cast<const format_specs&>(specs);
+      write_int_noinline<char>(appender, make_write_int_arg(value, format_specs.sign()), format_specs);
+    }
+    return appender.out();
+  }
+  // TODO: Implement other types
+  return out;
+}
+
 #ifndef FMT_CUSTOM_ASSERT_FAIL
 FMT_FUNC void assert_fail(const char* file, int line, const char* message) {
   // Use unchecked std::fprintf to avoid triggering another assertion when
