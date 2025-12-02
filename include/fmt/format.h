@@ -40,6 +40,11 @@
 
 #include "base.h"
 
+// Enhanced error handling feature flag, disabled by default for backward compatibility
+#ifndef FMT_ENABLE_ENHANCED_ERRORS
+#  define FMT_ENABLE_ENHANCED_ERRORS 0
+#endif
+
 // libc++ supports string_view in pre-c++17.
 #if FMT_HAS_INCLUDE(<string_view>) && \
     (FMT_CPLUSPLUS >= 201703L || defined(_LIBCPP_VERSION))
@@ -819,6 +824,35 @@ class basic_memory_buffer : public detail::buffer<T> {
     else if (new_capacity > max_size)
       new_capacity = max_of(size, max_size);
     T* old_data = buf.data();
+    
+#if FMT_ENABLE_ENHANCED_ERRORS
+    try {
+      T* new_data = self.alloc_.allocate(new_capacity);
+      // Suppress a bogus -Wstringop-overflow in gcc 13.1 (#3481).
+      detail::assume(buf.size() <= new_capacity);
+      // The following code doesn't throw, so the raw pointer above doesn't leak.
+      memcpy(new_data, old_data, buf.size() * sizeof(T));
+      self.set(new_data, new_capacity);
+      // deallocate must not throw according to the standard, but even if it does,
+      // the buffer already uses the new storage and will deallocate it in
+      // destructor.
+      if (old_data != self.store_) self.alloc_.deallocate(old_data, old_capacity);
+    } catch (const std::bad_alloc&) {
+      // Fall back to inline buffer if allocation fails
+      if (old_data != self.store_) {
+        // Copy data back to inline buffer
+        size_t copy_size = min_of(buf.size(), SIZE);
+        detail::copy<T>(old_data, old_data + copy_size, self.store_);
+        self.alloc_.deallocate(old_data, old_capacity);
+        self.set(self.store_, SIZE);
+        self.resize(copy_size);
+        FMT_THROW(format_out_of_memory_error(new_capacity));
+      } else {
+        // Already using inline buffer, can't grow further
+        FMT_THROW(format_out_of_memory_error(new_capacity));
+      }
+    }
+#else
     T* new_data = self.alloc_.allocate(new_capacity);
     // Suppress a bogus -Wstringop-overflow in gcc 13.1 (#3481).
     detail::assume(buf.size() <= new_capacity);
@@ -829,6 +863,7 @@ class basic_memory_buffer : public detail::buffer<T> {
     // the buffer already uses the new storage and will deallocate it in
     // destructor.
     if (old_data != self.store_) self.alloc_.deallocate(old_data, old_capacity);
+#endif
   }
 
  public:
@@ -970,9 +1005,127 @@ FMT_PRAGMA_CLANG(diagnostic ignored "-Wweak-vtables")
 
 /// An error reported from a formatting function.
 class FMT_SO_VISIBILITY("default") format_error : public std::runtime_error {
+ private:
+#if FMT_ENABLE_ENHANCED_ERRORS
+  size_t position_ = std::string::npos;
+#endif
  public:
   using std::runtime_error::runtime_error;
+#if FMT_ENABLE_ENHANCED_ERRORS
+  format_error(const char* message, size_t position)
+    : std::runtime_error(message), position_(position) {}
+  
+  format_error(const std::string& message, size_t position)
+    : std::runtime_error(message), position_(position) {}
+  
+  /// Returns the error position in the format string or std::string::npos if unknown
+  virtual size_t position() const noexcept { return position_; }
+  
+  /// Returns a detailed error message with full context
+  virtual std::string to_string() const { return what(); }
+#endif
 };
+
+#if FMT_ENABLE_ENHANCED_ERRORS
+/// Error thrown when an invalid type is used for formatting
+class FMT_SO_VISIBILITY("default") format_invalid_type_error : public format_error {
+private:
+  size_t position_;
+  std::string expected_type_;
+  std::string actual_type_;
+  
+public:
+  format_invalid_type_error(size_t pos, std::string expected, std::string actual)
+    : format_error(fmt::format("invalid type at position {}: expected {}, got {}", pos, expected, actual)),
+      position_(pos), expected_type_(std::move(expected)), actual_type_(std::move(actual)) {}
+  
+  size_t position() const noexcept override { return position_; }
+  const std::string& expected_type() const noexcept { return expected_type_; }
+  const std::string& actual_type() const noexcept { return actual_type_; }
+  
+  std::string to_string() const override {
+    return fmt::format("invalid type at position {}: expected {}, got {}", position_, expected_type_, actual_type_);
+  }
+};
+
+/// Error thrown when memory allocation fails during formatting
+class FMT_SO_VISIBILITY("default") format_out_of_memory_error : public format_error {
+private:
+  size_t requested_size_;
+  
+public:
+  explicit format_out_of_memory_error(size_t size)
+    : format_error(fmt::format("out of memory: failed to allocate {} bytes", size)),
+      requested_size_(size) {}
+  
+  size_t requested_size() const noexcept { return requested_size_; }
+  
+  std::string to_string() const override {
+    return fmt::format("out of memory: failed to allocate {} bytes", requested_size_);
+  }
+};
+
+/// Error thrown when an invalid format specifier is encountered
+class FMT_SO_VISIBILITY("default") format_invalid_specifier_error : public format_error {
+private:
+  size_t position_;
+  std::string specifier_;
+  std::string context_;
+  
+public:
+  format_invalid_specifier_error(size_t pos, std::string spec, std::string ctx = {})
+    : format_error(fmt::format("invalid format specifier '{}' at position {}", spec, pos)),
+      position_(pos), specifier_(std::move(spec)), context_(std::move(ctx)) {}
+  
+  size_t position() const noexcept override { return position_; }
+  const std::string& specifier() const noexcept { return specifier_; }
+  const std::string& context() const noexcept { return context_; }
+  
+  std::string to_string() const override {
+    if (context_.empty()) {
+      return fmt::format("invalid format specifier '{}' at position {}", specifier_, position_);
+    }
+    return fmt::format("invalid format specifier '{}' at position {}: {}", specifier_, position_, context_);
+  }
+};
+
+/// Error thrown when a named argument is not found or duplicated
+class FMT_SO_VISIBILITY("default") format_argument_error : public format_error {
+private:
+  size_t position_;
+  std::string arg_name_;
+  
+public:
+  format_argument_error(size_t pos, std::string arg_name, std::string message)
+    : format_error(std::move(message)), position_(pos), arg_name_(std::move(arg_name)) {}
+  
+  size_t position() const noexcept override { return position_; }
+  const std::string& arg_name() const noexcept { return arg_name_; }
+  
+  std::string to_string() const override {
+    return fmt::format("{} at position {} for argument '{}'", what(), position_, arg_name_);
+  }
+};
+
+/// Error thrown when a formatting operation exceeds the maximum allowed size
+class FMT_SO_VISIBILITY("default") format_size_exceeded_error : public format_error {
+private:
+  size_t max_size_;
+  size_t actual_size_;
+  
+public:
+  format_size_exceeded_error(size_t max_size, size_t actual_size)
+    : format_error(fmt::format("maximum size exceeded: requested {}, limit {}", actual_size, max_size)),
+      max_size_(max_size), actual_size_(actual_size) {}
+  
+  size_t max_size() const noexcept { return max_size_; }
+  size_t actual_size() const noexcept { return actual_size_; }
+  
+  std::string to_string() const override {
+    return fmt::format("maximum size exceeded: requested {}, limit {}", actual_size_, max_size_);
+  }
+};
+#endif
 
 class loc_value;
 
@@ -3801,7 +3954,13 @@ template <typename Char = char> struct format_handler {
     return begin;
   }
 
-  FMT_NORETURN void on_error(const char* message) { report_error(message); }
+  FMT_NORETURN void on_error(const char* message) {
+#if FMT_ENABLE_ENHANCED_ERRORS
+    report_error(message, parse_ctx.begin() - parse_ctx.format_str().data());
+#else
+    report_error(message);
+#endif
+  }
 };
 
 // It is used in format-inl.h and os.cc.
@@ -4356,6 +4515,50 @@ FMT_NODISCARD FMT_INLINE auto format(format_string<T...> fmt, T&&... args)
  *
  *     std::string answer = fmt::to_string(42);
  */
+
+#if FMT_ENABLE_ENHANCED_ERRORS
+/**
+ * @defgroup enhanced_errors Enhanced Error Handling
+ * @brief Enhanced error handling and recovery features
+ * @{
+ */
+
+/// Error handling callback function type
+/// Returns true to continue formatting, false to abort
+using error_handler = bool (*)(const format_error& err, std::optional<size_t> arg_index);
+
+/// Default error replacement strategy: returns "<fmt-error: ...>" with error description
+FMT_API std::string default_error_replacement(const format_error& err);
+
+/**
+ * Formats `args` according to specifications in `fmt` with error recovery
+ * Skips invalid arguments and continues formatting when errors are encountered
+ *
+ * **Example**:
+ *
+ *     std::string message = fmt::format_try("Hello, {}", 42); // Returns "Hello, <fmt-error: invalid type at position 7: expected string, got int>"
+ */
+template <typename... T>
+FMT_NODISCARD FMT_INLINE auto format_try(format_string<T...> fmt,
+                                         error_handler handler = nullptr,
+                                         const std::function<std::string(const format_error&)>& replacer = default_error_replacement,
+                                         T&&... args)
+    -> std::string;
+
+/**
+ * Formats `args` according to specifications in `fmt` into the output iterator `out` with error recovery
+ */
+template <typename OutputIt, typename... T,
+          FMT_ENABLE_IF(detail::is_output_iterator<OutputIt, char>::value)>
+FMT_INLINE auto format_to_try(OutputIt out, format_string<T...> fmt,
+                             error_handler handler = nullptr,
+                             const std::function<std::string(const format_error&)>& replacer = default_error_replacement,
+                             T&&... args)
+    -> OutputIt;
+
+/// @} // end of enhanced_errors group
+#endif
+
 template <typename T, FMT_ENABLE_IF(std::is_integral<T>::value)>
 FMT_NODISCARD FMT_CONSTEXPR_STRING auto to_string(T value) -> std::string {
   // The buffer should be large enough to store the number including the sign
