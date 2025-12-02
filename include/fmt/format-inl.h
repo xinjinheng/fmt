@@ -1457,6 +1457,17 @@ FMT_FUNC void vformat_to(buffer<char>& buf, string_view fmt, format_args args,
                       format_handler<>{parse_context<>(fmt), {out, args, loc}});
 }
 
+#if FMT_ENABLE_ENHANCED_ERRORS
+FMT_FUNC void vformat_try_to(buffer<char>& buf, string_view fmt, format_args args,
+                              locale_ref loc) {
+  auto out = appender(buf);
+  if (fmt.size() == 2 && equal2(fmt.data(), "{}"))
+    return args.get(0).visit(default_arg_formatter<char>{out});
+  parse_format_string(fmt,
+                      format_try_handler<>{parse_context<>(fmt), {out, args, loc}});
+}
+#endif
+
 template <typename T> struct span {
   T* data;
   size_t size;

@@ -819,7 +819,33 @@ class basic_memory_buffer : public detail::buffer<T> {
     else if (new_capacity > max_size)
       new_capacity = max_of(size, max_size);
     T* old_data = buf.data();
-    T* new_data = self.alloc_.allocate(new_capacity);
+    T* new_data = nullptr;
+    try {
+      new_data = self.alloc_.allocate(new_capacity);
+    } catch (const std::bad_alloc&) {
+      // Allocation failed, degrade to using the inline buffer only.
+      if (old_data == self.store_) {
+        // Already using the inline buffer, can't grow further.
+        // Try to fit as much as possible into the inline buffer.
+        self.set(self.store_, SIZE);
+        buf.try_resize(SIZE);
+        return;
+      }
+      // Fall back to the inline buffer.
+      T* inline_data = self.store_;
+      size_t inline_capacity = SIZE;
+      if (buf.size() > inline_capacity) {
+        // Data doesn't fit into the inline buffer, truncate it.
+        buf.try_resize(inline_capacity);
+      }
+      // Copy data to the inline buffer.
+      memcpy(inline_data, old_data, buf.size() * sizeof(T));
+      // Deallocate the old data.
+      if (old_data != self.store_) self.alloc_.deallocate(old_data, old_capacity);
+      // Set the buffer to use the inline buffer.
+      self.set(inline_data, inline_capacity);
+      return;
+    }
     // Suppress a bogus -Wstringop-overflow in gcc 13.1 (#3481).
     detail::assume(buf.size() <= new_capacity);
     // The following code doesn't throw, so the raw pointer above doesn't leak.
@@ -972,7 +998,294 @@ FMT_PRAGMA_CLANG(diagnostic ignored "-Wweak-vtables")
 class FMT_SO_VISIBILITY("default") format_error : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
+
+  /// Returns the error position in the format string (if available).
+  virtual size_t position() const noexcept {
+    return static_cast<size_t>(-1);
+  }
+
+  /// Returns the expected type (if available).
+  virtual string_view expected_type() const noexcept {
+    return {};
+  }
+
+  /// Returns the actual type (if available).
+  virtual string_view actual_type() const noexcept {
+    return {};
+  }
+
+  /// Returns the format string fragment around the error (if available).
+  virtual string_view format_fragment() const noexcept {
+    return {};
+  }
+
+  /// Returns the parameter index (if available).
+  virtual size_t param_index() const noexcept {
+    return static_cast<size_t>(-1);
+  }
+
+  /// Returns a string representation of the error including all context information.
+  virtual std::string to_string() const {
+    std::string result = what();
+    size_t pos = position();
+    if (pos != static_cast<size_t>(-1)) {
+      result += fmt::format(" (position: {})", pos);
+    }
+    string_view fragment = format_fragment();
+    if (!fragment.empty()) {
+      result += fmt::format(" (fragment: \"{}\")", fragment);
+    }
+    string_view expected = expected_type();
+    if (!expected.empty()) {
+      result += fmt::format(" (expected: {})", expected);
+    }
+    string_view actual = actual_type();
+    if (!actual.empty()) {
+      result += fmt::format(" (actual: {})", actual);
+    }
+    size_t param_idx = param_index();
+    if (param_idx != static_cast<size_t>(-1)) {
+      result += fmt::format(" (parameter: {})", param_idx);
+    }
+    return result;
+  }
 };
+
+/// An error indicating that the type of an argument does not match the format specifier.
+class FMT_SO_VISIBILITY("default") format_invalid_type_error : public format_error {
+ public:
+  /// Constructs an invalid type error.
+  /// \param message The error message.
+  /// \param pos The position in the format string where the error occurred.
+  /// \param expected The expected type.
+  /// \param actual The actual type.
+  /// \param fragment The format string fragment around the error.
+  /// \param param_idx The index of the parameter that caused the error.
+  format_invalid_type_error(string_view message, size_t pos = static_cast<size_t>(-1),
+                              string_view expected = {}, string_view actual = {},
+                              string_view fragment = {}, size_t param_idx = static_cast<size_t>(-1))
+      : format_error(std::string(message)), pos_(pos), expected_type_(expected),
+        actual_type_(actual), format_fragment_(fragment), param_index_(param_idx) {
+  }
+
+  size_t position() const noexcept override {
+    return pos_;
+  }
+
+  string_view expected_type() const noexcept override {
+    return expected_type_;
+  }
+
+  string_view actual_type() const noexcept override {
+    return actual_type_;
+  }
+
+  string_view format_fragment() const noexcept override {
+    return format_fragment_;
+  }
+
+  size_t param_index() const noexcept override {
+    return param_index_;
+  }
+
+ std::string to_string() const override {
+    std::string result = format_error::to_string();
+    string_view expected = expected_type();
+    if (!expected.empty()) {
+      result += fmt::format(" (expected: {})", expected);
+    }
+    string_view actual = actual_type();
+    if (!actual.empty()) {
+      result += fmt::format(" (actual: {})", actual);
+    }
+    size_t param_idx = param_index();
+    if (param_idx != static_cast<size_t>(-1)) {
+      result += fmt::format(" (parameter: {})", param_idx);
+    }
+    return result;
+  }
+
+  private:
+   size_t pos_;
+   std::string expected_type_;
+   std::string actual_type_;
+   std::string format_fragment_;
+   size_t param_index_;
+  };
+
+/// An error indicating that a memory allocation failed.
+class FMT_SO_VISIBILITY("default") format_out_of_memory_error : public format_error {
+ public:
+  /// Constructs an out-of-memory error.
+  /// \param message The error message.
+  /// \param requested_size The size of the memory block that was requested.
+  explicit format_out_of_memory_error(string_view message, size_t requested_size = 0)
+      : format_error(std::string(message)), requested_size_(requested_size) {
+  }
+
+  /// Returns the size of the memory block that was requested.
+  size_t requested_size() const noexcept {
+    return requested_size_;
+  }
+
+ std::string to_string() const override {
+    std::string result = format_error::to_string();
+    size_t requested_size = this->requested_size();
+    if (requested_size > 0) {
+      result += fmt::format(" (requested size: {} bytes)", requested_size);
+    }
+    return result;
+  }
+
+  private:
+   size_t requested_size_;
+  };
+
+/// An error indicating that an invalid format specifier was encountered.
+class FMT_SO_VISIBILITY("default") format_invalid_specifier_error : public format_error {
+ public:
+  /// Constructs an invalid specifier error.
+  /// \param message The error message.
+  /// \param pos The position in the format string where the error occurred.
+  /// \param specifier The invalid specifier.
+  /// \param fragment The format string fragment around the error.
+  format_invalid_specifier_error(string_view message, size_t pos = static_cast<size_t>(-1),
+                                    string_view specifier = {}, string_view fragment = {})
+      : format_error(std::string(message)), pos_(pos), specifier_(specifier),
+        format_fragment_(fragment) {
+  }
+
+  size_t position() const noexcept override {
+    return pos_;
+  }
+
+  string_view format_fragment() const noexcept override {
+    return format_fragment_;
+  }
+
+  /// Returns the invalid specifier.
+  string_view specifier() const noexcept {
+    return specifier_;
+  }
+
+ std::string to_string() const override {
+    std::string result = format_error::to_string();
+    string_view specifier = this->specifier();
+    if (!specifier.empty()) {
+      result += fmt::format(" (specifier: \"{}\")", specifier);
+    }
+    return result;
+  }
+
+  private:
+   size_t pos_;
+   std::string specifier_;
+   std::string format_fragment_;
+  };
+
+/// An error indicating that a named argument was not found.
+class FMT_SO_VISIBILITY("default") format_missing_argument_error : public format_error {
+ public:
+  /// Constructs a missing argument error.
+  /// \param message The error message.
+  /// \param pos The position in the format string where the error occurred.
+  /// \param arg_name The name of the missing argument.
+  /// \param fragment The format string fragment around the error.
+  format_missing_argument_error(string_view message, size_t pos = static_cast<size_t>(-1),
+                                 string_view arg_name = {}, string_view fragment = {})
+      : format_error(std::string(message)), pos_(pos), arg_name_(arg_name),
+        format_fragment_(fragment) {
+  }
+
+  size_t position() const noexcept override {
+    return pos_;
+  }
+
+  string_view format_fragment() const noexcept override {
+    return format_fragment_;
+  }
+
+  /// Returns the name of the missing argument.
+  string_view arg_name() const noexcept {
+    return arg_name_;
+  }
+
+ std::string to_string() const override {
+    std::string result = format_error::to_string();
+    string_view arg_name = this->arg_name();
+    if (!arg_name.empty()) {
+      result += fmt::format(" (argument name: \"{}\")", arg_name);
+    }
+    return result;
+  }
+
+  private:
+   size_t pos_;
+   std::string arg_name_;
+   std::string format_fragment_;
+  };
+
+/// An error indicating that a named argument was duplicated.
+class FMT_SO_VISIBILITY("default") format_duplicate_argument_error : public format_error {
+ public:
+  /// Constructs a duplicate argument error.
+  /// \param message The error message.
+  /// \param pos The position in the format string where the error occurred.
+  /// \param arg_name The name of the duplicated argument.
+  /// \param fragment The format string fragment around the error.
+  format_duplicate_argument_error(string_view message, size_t pos = static_cast<size_t>(-1),
+                                    string_view arg_name = {}, string_view fragment = {})
+      : format_error(std::string(message)), pos_(pos), arg_name_(arg_name),
+        format_fragment_(fragment) {
+  }
+
+  size_t position() const noexcept override {
+    return pos_;
+  }
+
+  string_view format_fragment() const noexcept override {
+    return format_fragment_;
+  }
+
+  /// Returns the name of the duplicated argument.
+  string_view arg_name() const noexcept {
+    return arg_name_;
+  }
+
+ private:
+  size_t pos_;
+  std::string arg_name_;
+  std::string format_fragment_;
+};
+
+/// An error indicating that the format string is invalid.
+class FMT_SO_VISIBILITY("default") format_invalid_format_string_error : public format_error {
+ public:
+  /// Constructs an invalid format string error.
+  /// \param message The error message.
+  /// \param pos The position in the format string where the error occurred.
+  /// \param fragment The format string fragment around the error.
+  format_invalid_format_string_error(string_view message, size_t pos = static_cast<size_t>(-1),
+                                        string_view fragment = {})
+      : format_error(std::string(message)), pos_(pos), format_fragment_(fragment) {
+  }
+
+  size_t position() const noexcept override {
+    return pos_;
+  }
+
+  string_view format_fragment() const noexcept override {
+    return format_fragment_;
+  }
+
+ std::string to_string() const override {
+    return format_error::to_string();
+  }
+
+  private:
+   size_t pos_;
+   std::string format_fragment_;
+  };
 
 class loc_value;
 
@@ -3811,6 +4124,96 @@ FMT_API void do_report_error(format_func func, int error_code,
 
 FMT_API void format_error_code(buffer<char>& out, int error_code,
                                string_view message) noexcept;
+
+#if FMT_ENABLE_ENHANCED_ERRORS
+/// A handler for error recovery during formatting.
+template <typename Char = char> struct format_try_handler : format_handler<Char> {
+  using base = format_handler<Char>;
+  using base::base;
+  using base::ctx;
+  using base::parse_ctx;
+
+  /// A function that replaces an error with a string.
+  using error_replacer = std::function<std::basic_string<Char>(const format_error&)>;
+
+  /// Constructs a format_try_handler with a custom error replacer.
+  format_try_handler(parse_context<Char> parse_ctx, buffered_context<Char> ctx,
+                     error_replacer replacer = nullptr)
+      : base{std::move(parse_ctx), std::move(ctx)}, replacer_{std::move(replacer)} {
+  }
+
+  /// Handles an error by replacing it with a string.
+  void on_error(const char* message) override {
+    // Create a basic format_error with the message.
+    format_error error(message);
+
+    // Replace the error with a string.
+    std::basic_string<Char> replacement;
+    if (replacer_) {
+      replacement = replacer_(error);
+    } else {
+      // Use the default replacement format.
+      replacement = fmt::format(FMT_STRING("<fmt-error: {}\>"), message);
+    }
+
+    // Write the replacement string to the output.
+    copy_noinline<Char>(replacement.data(), replacement.data() + replacement.size(),
+                         ctx.out());
+
+    // Skip the rest of the replacement field.
+    auto begin = parse_ctx.begin();
+    auto end = begin + parse_ctx.size();
+    int bracket_count = 1;
+    while (begin != end && bracket_count > 0) {
+      if (*begin == '{') {
+        ++bracket_count;
+      } else if (*begin == '}') {
+        --bracket_count;
+      }
+      ++begin;
+    }
+    parse_ctx.advance_to(begin);
+  }
+
+ private:
+  error_replacer replacer_;
+};
+
+/// Formats a string with error recovery.
+/// \param fmt The format string.
+/// \param args The arguments to format.
+/// \param replacer A function that replaces an error with a string.
+/// 
+eturn The formatted string.
+template <typename... Args>
+auto format_try(string_view fmt, Args&&... args) -> std::string {
+  auto buffer = memory_buffer();
+  detail::vformat_try_to(buffer, fmt, fmt::make_format_args(args...));
+  return to_string(buffer);
+}
+
+/// Formats a string with error recovery and writes the result to a buffer.
+/// \param buf The buffer to write to.
+/// \param fmt The format string.
+/// \param args The arguments to format.
+/// \param replacer A function that replaces an error with a string.
+template <typename Char, typename... Args>
+void format_try_to(buffer<Char>& buf, string_view fmt, Args&&... args) {
+  detail::vformat_try_to(buf, fmt, fmt::make_format_args(args...));
+}
+
+/// Formats a string with error recovery and writes the result to an output iterator.
+/// \param out The output iterator to write to.
+/// \param fmt The format string.
+/// \param args The arguments to format.
+/// \param replacer A function that replaces an error with a string.
+template <typename OutputIt, typename... Args>
+OutputIt format_try_to(OutputIt out, string_view fmt, Args&&... args) {
+  memory_buffer buf;
+  detail::vformat_try_to(buf, fmt, fmt::make_format_args(args...));
+  return std::copy(buf.begin(), buf.end(), out);
+}
+#endif
 
 template <typename T, typename Char, type TYPE>
 template <typename FormatContext>
