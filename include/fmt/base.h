@@ -23,6 +23,12 @@
 // The fmt library version in the form major * 10000 + minor * 100 + patch.
 #define FMT_VERSION 120100
 
+// Enable enhanced error handling with detailed diagnostics and recovery.
+// Defaults to 0 (disabled) to maintain backward compatibility.
+#ifndef FMT_ENABLE_ENHANCED_ERRORS
+#define FMT_ENABLE_ENHANCED_ERRORS 0
+#endif
+
 // Detect compiler versions.
 #if defined(__clang__) && !defined(__ibmxl__)
 #  define FMT_CLANG_VERSION (__clang_major__ * 100 + __clang_minor__)
@@ -2450,6 +2456,11 @@ FMT_CONSTEXPR inline auto is_locking() -> bool {
 
 FMT_API void vformat_to(buffer<char>& buf, string_view fmt, format_args args,
                         locale_ref loc = {});
+
+#if FMT_ENABLE_ENHANCED_ERRORS
+FMT_API void vformat_try_to(buffer<char>& buf, string_view fmt, format_args args,
+                              locale_ref loc = {});
+#endif
 
 #if FMT_WIN32
 FMT_API void vprint_mojibake(FILE*, string_view, format_args, bool);
