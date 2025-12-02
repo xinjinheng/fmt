@@ -16,6 +16,7 @@
 #  include <limits.h>  // CHAR_BIT
 #  include <stdio.h>   // FILE
 #  include <string.h>  // memcmp
+#  include <optional>  // std::optional
 
 #  include <type_traits>  // std::enable_if
 #endif
@@ -661,6 +662,7 @@ struct formatter {
 /// at runtime.
 // This function is intentionally not constexpr to give a compile-time error.
 FMT_NORETURN FMT_API void report_error(const char* message);
+FMT_NORETURN FMT_API void report_error(const char* message, size_t position);
 
 enum class presentation_type : unsigned char {
   // Common specifiers:

@@ -145,6 +145,18 @@ FMT_FUNC void report_error(const char* message) {
   FMT_THROW(format_error(message));
 }
 
+FMT_FUNC void report_error(const char* message, size_t position) {
+#if FMT_MSC_VERSION || defined(__NVCC__)
+  volatile bool b = true;
+  if (!b) return;
+#endif
+#if FMT_ENABLE_ENHANCED_ERRORS
+  FMT_THROW(format_error(message, position));
+#else
+  FMT_THROW(format_error(message));
+#endif
+}
+
 template <typename Locale> typename Locale::id format_facet<Locale>::id;
 
 template <typename Locale> format_facet<Locale>::format_facet(Locale& loc) {
@@ -1445,6 +1457,108 @@ FMT_FUNC auto vformat(string_view fmt, format_args args) -> std::string {
   detail::vformat_to(buffer, fmt, args);
   return to_string(buffer);
 }
+
+#if FMT_ENABLE_ENHANCED_ERRORS
+FMT_FUNC std::string default_error_replacement(const format_error& err) {
+  if (err.position() != std::string::npos) {
+    return fmt::format("<fmt-error at position {}: {}>", err.position(), err.what());
+  }
+  return fmt::format("<fmt-error: {}>", err.what());
+}
+
+namespace detail {
+  template <typename OutputIt, typename Char, typename... Args>
+  struct recovery_format_handler : format_handler<Char> {
+    using base = format_handler<Char>;
+    
+    error_handler handler_;
+    const std::function<std::string(const format_error&)>& replacer_;
+    OutputIt out_;
+    vargs<Args...> args_;
+    
+    recovery_format_handler(parse_context<Char> parse_ctx, buffered_context<Char> ctx,
+                           error_handler handler, const std::function<std::string(const format_error&)>& replacer,
+                           OutputIt out, vargs<Args...> args)
+      : base{parse_ctx, ctx}, handler_(handler), replacer_(replacer), out_(out), args_(args) {}
+    
+    void on_text(const Char* begin, const Char* end) override {
+      copy_noinline<Char>(begin, end, out_);
+    }
+    
+    void on_replacement_field(int id, const Char* specs) override {
+      try {
+        this->base::on_replacement_field(id, specs);
+      } catch (const format_error& err) {
+        handle_error(err, id);
+      }
+    }
+    
+    auto on_format_specs(int id, const Char* begin, const Char* end) -> const Char* override {
+      try {
+        return this->base::on_format_specs(id, begin, end);
+      } catch (const format_error& err) {
+        handle_error(err, id);
+        return end;
+      }
+    }
+    
+    FMT_NORETURN void on_error(const char* message) override {
+      size_t position = this->parse_ctx.begin() - this->parse_ctx.format_str().data();
+      format_error err(message, position);
+      handle_error(err, std::nullopt);
+    }
+    
+  private:
+    void handle_error(const format_error& err, std::optional<size_t> arg_id) {
+      if (handler_ && !handler_(err, arg_id)) {
+        throw;
+      }
+      std::string replacement = replacer_(err);
+      copy_noinline<char>(replacement.data(), replacement.data() + replacement.size(), out_);
+    }
+  };
+}
+
+template <typename... T>
+FMT_INLINE auto format_try(format_string<T...> fmt,
+                           error_handler handler, const std::function<std::string(const format_error&)>& replacer,
+                           T&&... args)
+    -> std::string {
+  memory_buffer buffer;
+  auto ctx = detail::buffered_context<char>{appender(buffer), vargs<T...>{{args...}}, {}};
+  try {
+    detail::recovery_format_handler<detail::appender, char, T...>
+        recovery_handler(detail::parse_context<>(fmt.str), ctx, handler, replacer, appender(buffer), vargs<T...>{{args...}});
+    detail::parse_format_string(fmt.str, recovery_handler);
+  } catch (const format_error& err) {
+    if (!handler || handler(err, std::nullopt)) {
+      FMT_THROW(err);
+    }
+    fmt::format_to(buffer, "{}", replacer(err));
+  }
+  return to_string(buffer);
+}
+
+template <typename OutputIt, typename... T,
+          FMT_ENABLE_IF(detail::is_output_iterator<OutputIt, char>::value)>
+FMT_INLINE auto format_to_try(OutputIt out, format_string<T...> fmt,
+                              error_handler handler, const std::function<std::string(const format_error&)>& replacer,
+                              T&&... args)
+    -> OutputIt {
+  auto ctx = detail::buffered_context<char>{out, vargs<T...>{{args...}}, {}};
+  try {
+    detail::recovery_format_handler<OutputIt, char, T...>
+        recovery_handler(detail::parse_context<>(fmt.str), ctx, handler, replacer, out, vargs<T...>{{args...}});
+    detail::parse_format_string(fmt.str, recovery_handler);
+  } catch (const format_error& err) {
+    if (!handler || handler(err, std::nullopt)) {
+      FMT_THROW(err);
+    }
+    out = fmt::format_to(out, "{}", replacer(err));
+  }
+  return out;
+}
+#endif
 
 namespace detail {
 
